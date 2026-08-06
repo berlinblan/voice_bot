@@ -1,3 +1,0 @@
-aiogram
-pydub
-audioop-lts
