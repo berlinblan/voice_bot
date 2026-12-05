@@ -1,4 +1,4 @@
-"""VoiceChanger Pro — standalone build. Install aiogram==3.34.0 and python-dotenv, FFmpeg/FFprobe. The supplied bot token is configured in this private copy; keep the file private. Admin ID and channels are preconfigured."""
+"""VoiceChanger Pro — standalone build. Install aiogram==3.34.0, FFmpeg/FFprobe; no python-dotenv needed. The supplied bot token is configured in this private copy; keep the file private. Admin ID and channels are preconfigured."""
 from __future__ import annotations
 
 
@@ -411,7 +411,7 @@ from aiogram.enums import ChatAction, ChatMemberStatus, ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile, Message
-from dotenv import load_dotenv
+from aiohttp import web
 
 
 LOG = logging.getLogger("voicechanger")
@@ -432,10 +432,9 @@ class Config:
 
     @classmethod
     def from_env(cls):
-        load_dotenv()
         token = (os.getenv("BOT_TOKEN") or TOKEN).strip()
         if not token or token == "YOUR_NEW_BOT_TOKEN_HERE":
-            raise RuntimeError("Set BOT_TOKEN to your new BotFather token in .env.")
+            raise RuntimeError("Set BOT_TOKEN in the environment or in the TOKEN constant.")
         config = cls(
             token=token,
             admin_id=int(os.getenv("ADMIN_ID", str(DEFAULT_ADMIN_ID))),
@@ -774,6 +773,28 @@ async def configure_commands(bot: Bot, config: Config):
     except TelegramAPIError:
         LOG.warning("Admin must start the bot to enable their private command menu.")
 
+async def start_render_health_server():
+    """Render Web Services need an HTTP listener; a worker needs no port."""
+    port = os.getenv("PORT")
+    if not port:
+        return None
+
+    async def health(request):
+        return web.Response(text="VoiceChanger Pro is running", content_type="text/plain")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/healthz", health)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", int(port)).start()
+    except BaseException:
+        await runner.cleanup()
+        raise
+    LOG.info("HTTP health check listening on port %s", port)
+    return runner
+
 async def main():
     config = Config.from_env()
     rubberband = await check_engine()
@@ -785,15 +806,19 @@ async def main():
     studio = VoiceStudio(config, db, rubberband)
     dp = Dispatcher()
     dp.include_router(studio.router)
+    health_runner = None
     try:
         await configure_commands(bot, config)
         await bot.delete_webhook(drop_pending_updates=False)
+        health_runner = await start_render_health_server()
         LOG.info("VoiceChanger Pro running — %s", "Rubber Band" if rubberband else "Standard DSP")
         # Only one polling process should operate on this token.
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(),
                                tasks_concurrency_limit=64, tasks_shutdown_timeout=30,
                                close_bot_session=False)
     finally:
+        if health_runner is not None:
+            await health_runner.cleanup()
         await bot.session.close()
         db.close()
 
