@@ -7,6 +7,11 @@ from __future__ import annotations
 import asyncio
 import shutil
 import math
+import json
+import hashlib
+import hmac
+import secrets
+from urllib.parse import parse_qsl, urlsplit
 from pathlib import Path
 
 # Pitch ratios are deliberately tuned for intelligibility, not voice impersonation.
@@ -145,6 +150,20 @@ class Storage:
                 key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0
             );
             INSERT OR IGNORE INTO totals VALUES ('conversions', 0);
+            INSERT OR IGNORE INTO totals VALUES ('ad_rewards', 0);
+            INSERT OR IGNORE INTO totals VALUES ('sponsor_rewards', 0);
+            CREATE TABLE IF NOT EXISTS studio_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ad_passes (
+                user_id INTEGER PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                until INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ad_attempts (
+                ymid TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                created INTEGER NOT NULL,
+                rewarded INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS ad_attempts_user_created ON ad_attempts(user_id, created);
         """)
         self.db.commit()
 
@@ -177,6 +196,94 @@ class Storage:
         """, (int(time.time()) - 86400,)).fetchone()
         conversions = self.db.execute("SELECT value FROM totals WHERE key='conversions'").fetchone()[0]
         return {"total": row["total"], "active": row["active"], "conversions": conversions}
+
+    def get_setting(self, key):
+        row = self.db.execute("SELECT value FROM studio_settings WHERE key=?",(key,)).fetchone()
+        return row[0] if row else None
+
+    def set_setting(self,key,value):
+        with self.db:
+            self.db.execute("INSERT INTO studio_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,value))
+
+    def active_until(self, user_id: int) -> int:
+        row = self.db.execute("SELECT until FROM ad_passes WHERE user_id=?", (user_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def ad_attempt(self, user_id: int) -> str | None:
+        now = int(time.time())
+        with self.db:
+            # Monetag retries may take ~38 hours; retain attempts for 48 hours.
+            self.db.execute("DELETE FROM ad_attempts WHERE created < ?", (now - 172800,))
+            if self.active_until(user_id) > now:
+                return None
+            recent = self.db.execute(
+                "SELECT created FROM ad_attempts WHERE user_id=? ORDER BY created DESC LIMIT 1", (user_id,)
+            ).fetchone()
+            if recent and recent[0] > now - 30:
+                raise ValueError("WAIT")
+            ymid = "m-" + secrets.token_urlsafe(24)
+            self.db.execute("INSERT INTO ad_attempts(ymid,user_id,created) VALUES(?,?,?)", (ymid,user_id,now))
+        return ymid
+
+    def sponsor_attempt(self, uid: int) -> str:
+        now = int(time.time())
+        row = self.db.execute("SELECT ymid FROM ad_attempts WHERE user_id=? AND ymid LIKE 's-%' AND rewarded=0 AND created>=? ORDER BY created DESC LIMIT 1",
+            (uid,now-300)).fetchone()
+        if row:
+            return row[0]
+        ymid = "s-" + secrets.token_urlsafe(18)
+        with self.db:
+            self.db.execute("DELETE FROM ad_attempts WHERE created < ?",(now-172800,))
+            self.db.execute("INSERT INTO ad_attempts(ymid,user_id,created) VALUES(?,?,?)",(ymid,uid,now))
+        return ymid
+
+    def claim_sponsor(self, ymid: str, uid: int) -> str:
+        if not ymid.startswith("s-"):
+            return "invalid"
+        row = self.db.execute("SELECT user_id,created,rewarded FROM ad_attempts WHERE ymid=?",(ymid,)).fetchone()
+        if not row or row["user_id"] != uid:
+            return "invalid"
+        if row["rewarded"]:
+            return "done" if self.active_until(uid) > time.time() else "invalid"
+        age = int(time.time()) - row["created"]
+        if age < 5:
+            return "wait"
+        if age > 300:
+            return "invalid"
+        return "done" if self.reward_ad(ymid,str(uid),sponsor=True) else "invalid"
+
+    def reward_ad(self, ymid: str, telegram_id: str = "", sponsor=False) -> bool:
+        if sponsor != ymid.startswith("s-"):
+            return False
+        now = int(time.time())
+        # One atomic reward per unique show. Retries/clicks cannot double-credit.
+        with self.db:
+            row = self.db.execute("SELECT user_id,created,rewarded FROM ad_attempts WHERE ymid=?", (ymid,)).fetchone()
+            if not row or row["rewarded"] or row["created"] < now - 172800:
+                return False
+            uid = row["user_id"]
+            if telegram_id and telegram_id != str(uid):
+                return False
+            self.db.execute("UPDATE ad_attempts SET rewarded=1 WHERE ymid=?", (ymid,))
+            self.db.execute("""
+                INSERT INTO ad_passes(user_id,until) VALUES (?,?)
+                ON CONFLICT(user_id) DO UPDATE SET until=MAX(ad_passes.until,excluded.until)
+            """, (uid,now + 1200))
+            self.db.execute("UPDATE totals SET value=value+1 WHERE key=?",("sponsor_rewards" if sponsor else "ad_rewards",))
+            return True
+
+    def extra_stats(self) -> dict:
+        now = int(time.time())
+        row = self.db.execute(
+            "SELECT COUNT(*) AS active FROM users WHERE last_seen>=?", (now-30*86400,)
+        ).fetchone()
+        return {
+            "active30": row["active"],
+            "converted_users": self.db.execute("SELECT COUNT(*) FROM users WHERE conversions>0").fetchone()[0],
+            "unlocked": self.db.execute("SELECT COUNT(*) FROM ad_passes WHERE until>?", (now,)).fetchone()[0],
+            "ad_rewards": self.db.execute("SELECT value FROM totals WHERE key='ad_rewards'").fetchone()[0],
+            "sponsor_rewards": self.db.execute("SELECT value FROM totals WHERE key='sponsor_rewards'").fetchone()[0],
+        }
 
     def add_ticket(self, message_id: int, user_id: int) -> None:
         with self.db:
@@ -320,6 +427,63 @@ L = {
         "refresh": "🔄 Refresh",
     },
 }
+EXTRA = {
+    "ku": {
+        "support_btn": "💬 پەیوەندی بە ئەدمین",
+        "support_prompt": "💬 <b>پەیوەندی بە ئەدمین</b>\n\nپەیامێکی نووسراو بنێرە. ئەم پەیامە و ئایدییەکەت بۆ ئەدمین دەنێردرێن؛ ڤۆیسەکان بە شێوەی خۆکار نانێردرێن.",
+        "support_hint": "بۆ ناردنی نامە بە ئەدمین، دوگمەی پەیوەندی بە ئەدمین دابگرە.",
+        "support_cancel": "↩️ پاشگەزبوونەوە",
+        "ad_btn": "🎁 ڕێکلام • ٢٠ خولەک",
+        "ad_locked": "🔒 <b>ستودیۆی دەنگ</b>\n\nڕێکلامێکی پشتڕاستکراو ببینە بۆ ٢٠ خولەک بەکارهێنانی هەموو کاریگەرییەکان. پاش تەواوبوونەوە ڤۆیسەکەت دووبارە بنێرە.",
+        "ad_active": "🟢 ماوەی بەکارهێنان: <b>{time}</b>",
+        "ad_watch": "▶️ بینینی ڕێکلام",
+        "ad_check": "🔄 پشکنینی ماوە",
+        "ad_off": "🎁 ڕێکلام هێشتا چالاک نەکراوە؛ ستودیۆ بەخۆڕایی بەردەستە.",
+    },
+    "ar": {
+        "support_btn": "💬 التواصل مع الإدارة",
+        "support_prompt": "💬 <b>التواصل مع الإدارة</b>\n\nأرسل رسالة نصية. سيتم إرسال هذه الرسالة ومعرّفك للإدارة؛ لا تُرسل المقاطع الصوتية تلقائياً.",
+        "support_hint": "لإرسال رسالة للإدارة اضغط زر التواصل مع الإدارة.",
+        "support_cancel": "↩️ إلغاء",
+        "ad_btn": "🎁 إعلان • 20 دقيقة",
+        "ad_locked": "🔒 <b>استوديو الصوت</b>\n\nشاهد إعلاناً مؤكداً لتفعيل جميع المؤثرات لمدة 20 دقيقة. بعد التفعيل أعد إرسال المقطع.",
+        "ad_active": "🟢 الوقت المتبقي: <b>{time}</b>",
+        "ad_watch": "▶️ مشاهدة إعلان",
+        "ad_check": "🔄 تحقق من الوقت",
+        "ad_off": "🎁 الإعلانات غير مفعلة بعد؛ الاستوديو مجاني.",
+    },
+    "en": {
+        "support_btn": "💬 Contact admin",
+        "support_prompt": "💬 <b>Contact admin</b>\n\nSend one text message. This message and your user ID will be shared with the admin. Audio is not automatically forwarded.",
+        "support_hint": "To message the admin, tap Contact admin.",
+        "support_cancel": "↩️ Cancel",
+        "ad_btn": "🎁 Reward ad • 20 min",
+        "ad_locked": "🔒 <b>Unlock your studio</b>\n\nWatch a verified ad to use all effects for 20 minutes. After unlocking, resend your voice note.",
+        "ad_active": "🟢 Studio pass remaining: <b>{time}</b>",
+        "ad_watch": "▶️ Watch reward ad",
+        "ad_check": "🔄 Check pass",
+        "ad_off": "🎁 Ads are not enabled yet; the studio is free.",
+    },
+}
+for _locale, _values in EXTRA.items():
+    L[_locale].update(_values)
+L["ku"]["privacy"] += "\n\nئەگەر ڕێکلام چالاک بێت، Monetag دەکرێت ئایدی تێلەگرام و زانیارییەکانی ڕێکلام بۆ پشکنین بەکاربهێنێت. بۆت ماوەی دەستپێگەیشتن و ناسێنەری ڕێکلام هەڵدەگرێت."
+L["ar"]["privacy"] += "\n\nعند تفعيل الإعلانات قد يعالج Monetag معرّف تيليجرام وبيانات الإعلان للتحقق. يخزن البوت معرّف الإعلان ووقت صلاحية الوصول."
+L["ku"]["privacy"] += "\nڕێکلامی سپۆنسەر: ماوەی چاوەڕوانی و کردنیەوەی ٢٠ خولەک تۆمار دەکرێت."
+L["ar"]["privacy"] += "\nإعلانات الرعاة: يتم تسجيل وقت الانتظار وتفعيل 20 دقيقة."
+L["en"]["privacy"] += "\nDirect sponsor ads record the wait and the 20-minute unlock."
+L["en"]["privacy"] += "\n\nIf ads are enabled, Monetag may process your Telegram ID and ad interaction data. The bot stores ad session identifiers and pass expiry."
+
+SPONSOR_COPY = {
+ "ku":{"sponsor_title":"📢 <b>ڕێکلامی سپۆنسەر</b>","sponsor_instruction":"پاش ٥ چرکە، دوگمەی بەردەوامبوون دابگرە بۆ ٢٠ خولەک. کلیک لە لینکی ڕێکلام ناچاری نییە.","sponsor_claim":"✅ بەردەوامبوون • ٢٠ خولەک","sponsor_wait":"تکایە ٥ چرکە چاوەڕێ بکە.","sponsor_link":"🔗 زیاتر بزانە","sponsor_done":"✅ ٢٠ خولەک چالاکە!"},
+ "ar":{"sponsor_title":"📢 <b>إعلان الراعي</b>","sponsor_instruction":"بعد 5 ثوانٍ اضغط متابعة لتفعيل 20 دقيقة. فتح رابط الإعلان اختياري.","sponsor_claim":"✅ متابعة • 20 دقيقة","sponsor_wait":"انتظر 5 ثوانٍ.","sponsor_link":"🔗 اعرف المزيد","sponsor_done":"✅ تم تفعيل 20 دقيقة!"},
+ "en":{"sponsor_title":"📢 <b>Sponsored message</b>","sponsor_instruction":"After 5 seconds, tap Continue for 20 minutes. Opening the advertiser link is optional.","sponsor_claim":"✅ Continue • 20 min","sponsor_wait":"Please wait 5 seconds.","sponsor_link":"🔗 Learn more","sponsor_done":"✅ Your 20-minute pass is active!"}
+}
+for _locale,_values in SPONSOR_COPY.items():
+    L[_locale].update(_values)
+L["ku"]["sponsor_locked"]="🔒 <b>ستودیۆی دەنگ</b>\n\nڕێکلامی سپۆنسەر ببینە بۆ ٢٠ خولەک بەکارهێنانی هەموو کاریگەرییەکان."
+L["ar"]["sponsor_locked"]="🔒 <b>استوديو الصوت</b>\n\nاعرض إعلان الراعي لتفعيل جميع المؤثرات لمدة 20 دقيقة."
+L["en"]["sponsor_locked"]="🔒 <b>Unlock the studio</b>\n\nView a sponsored message for 20 minutes of access."
 TITLES = {
     "ku": ("🎙 سروشتی", "👴 بەتەمەن", "👦 گەنج", "👩 ناسک", "👶 منداڵ", "🤪 کۆمیدی",
            "🤖 ڕۆبۆت", "🦁 قووڵ", "📻 ڕادیۆ", "🌌 دەنگدانەوە", "👽 بێگانە", "🐢 هێواش"),
@@ -356,10 +520,13 @@ def gate_keyboard(lang, channels):
     rows.extend(language_keyboard(lang, back=False).inline_keyboard)
     return keyboard(*rows)
 
-def menu_keyboard(lang, is_admin=False):
+def menu_keyboard(lang, is_admin=False, ads_enabled=False):
     rows = [[button(t(lang, "effects_btn"), "effects", primary=True)],
             [button(t(lang, "format_btn"), "formats"), button(t(lang, "lang_btn"), "languages")],
             [button(t(lang, "help_btn"), "help"), button(t(lang, "privacy_btn"), "privacy")]]
+    rows.append([button(t(lang, "support_btn"), "support:open", primary=True)])
+    if ads_enabled and not is_admin:
+        rows.append([button(t(lang, "ad_btn"), "ads", primary=True)])
     if is_admin:
         rows.append([button(t(lang, "admin"), "admin")])
     return keyboard(*rows)
@@ -401,7 +568,7 @@ import logging
 import os
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from pathlib import Path
 
@@ -410,7 +577,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatMemberStatus, ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile, Message, WebAppInfo
 from aiohttp import web
 
 
@@ -429,6 +596,32 @@ class Config:
     max_seconds: int = 300
     parallel_jobs: int = 3
     timeout: int = 120
+    monetag_zone: str = ""
+    monetag_sdk_url: str = ""
+    postback_secret: str = ""
+    public_base_url: str = ""
+    sponsor_text: str = ""
+    sponsor_url: str = ""
+
+    @property
+    def sponsor_enabled(self) -> bool:
+        return bool(0 < len(self.sponsor_text) <= 2500)
+
+    @property
+    def ads_enabled(self) -> bool:
+        return self.sponsor_enabled or self.monetag_enabled
+
+    @property
+    def monetag_enabled(self) -> bool:
+        sdk = urlsplit(self.monetag_sdk_url)
+        base = urlsplit(self.public_base_url)
+        return bool(
+            self.monetag_zone.isdigit() and 1 <= len(self.monetag_zone) <= 16
+            and sdk.scheme == "https" and sdk.hostname and not sdk.username and not sdk.password
+            and base.scheme == "https" and base.hostname and base.path in ("", "/")
+            and not base.query and not base.fragment and not base.username and not base.password
+            and len(self.postback_secret) >= 32
+        )
 
     @classmethod
     def from_env(cls):
@@ -443,6 +636,13 @@ class Config:
             max_seconds=int(os.getenv("MAX_AUDIO_SECONDS", "300")),
             parallel_jobs=int(os.getenv("MAX_PARALLEL_JOBS", "3")),
             timeout=int(os.getenv("CONVERSION_TIMEOUT", "120")),
+            monetag_zone=os.getenv("MONETAG_ZONE_ID", "").strip(),
+            monetag_sdk_url=os.getenv("MONETAG_SDK_URL", "").strip(),
+            postback_secret=os.getenv("MONETAG_POSTBACK_SECRET", "").strip(),
+            public_base_url=(os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/"),
+            sponsor_text=os.getenv("SPONSOR_TEXT", "").strip(),
+            sponsor_url=os.getenv("SPONSOR_URL", "").strip(),
+
         )
         if not (config.admin_id > 0 and 1 <= config.max_mb <= 19 and
                 1 <= config.max_seconds <= 600 and 1 <= config.parallel_jobs <= 8 and
@@ -478,12 +678,14 @@ async def check_subscriptions(bot: Bot, user_id: int) -> Subscription:
 
 class VoiceStudio:
     def __init__(self, config: Config, storage: Storage, rubberband: bool):
-        self.config = config
+        saved_sponsor = storage.get_setting("sponsor_text")
+        self.config = replace(config,sponsor_text=saved_sponsor) if saved_sponsor is not None else config
         self.db = storage
         self.rubberband = rubberband
         self.sem = asyncio.Semaphore(config.parallel_jobs)
         self.processing: set[int] = set()
         self.support_rate: dict[int, float] = {}
+        self.support_waiting: dict[int, float] = {}
         self.router = Router(name="voice_studio")
         self.router.message.filter(F.chat.type == ChatType.PRIVATE)
         self.router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
@@ -499,6 +701,9 @@ class VoiceStudio:
         r.message.register(self.delete_data, Command("delete_my_data"))
         r.message.register(self.support, Command("support"))
         r.message.register(self.admin, Command("admin", "stats"))
+        r.message.register(self.ads_command, Command("ads"))
+        r.message.register(self.sponsor_command, Command("sponsor"))
+        r.message.register(self.sponsor_off, Command("sponsoroff"))
         r.message.register(self.admin_reply, F.from_user.id == self.config.admin_id, F.reply_to_message, F.text)
         r.message.register(self.audio, F.voice | F.audio | F.document)
         r.message.register(self.other)
@@ -529,8 +734,38 @@ class VoiceStudio:
         await self.show(event, self.gate_text(lang, status), gate_keyboard(lang, CHANNELS))
         return False
 
+    def ad_seconds(self, uid: int) -> int:
+        return max(0, self.db.active_until(uid) - int(time.time()))
+
+    def can_convert(self, uid: int) -> bool:
+        return uid == self.config.admin_id or not self.config.ads_enabled or self.ad_seconds(uid) > 0
+
+    def ad_menu(self, lang, uid):
+        seconds = self.ad_seconds(uid)
+        if not self.config.ads_enabled or uid == self.config.admin_id:
+            return header(lang, t(lang, "ad_off")), back_keyboard(lang)
+        if seconds:
+            remaining = f"{seconds//60:02d}:{seconds%60:02d}"
+            return header(lang, t(lang,"ad_active",time=remaining)), keyboard(
+                [button(t(lang,"ad_check"), "ads")], [button(t(lang,"back"),"menu")])
+        if self.config.sponsor_enabled:
+            return header(lang,t(lang,"sponsor_locked")), keyboard(
+                [button(t(lang,"ad_watch"),"sponsor:open",primary=True)],
+                [button(t(lang,"ad_check"),"ads"),button(t(lang,"back"),"menu")])
+        url = f"{self.config.public_base_url}/ads?lang={lang}"
+        return header(lang,t(lang,"ad_locked")), keyboard(
+            [Button(text=t(lang,"ad_watch"),web_app=WebAppInfo(url=url))],
+            [button(t(lang,"ad_check"),"ads"),button(t(lang,"back"),"menu")])
+
     async def open_menu(self, event: Message | CallbackQuery, user):
-        return await self.show(event, menu_text(user), menu_keyboard(user["lang"], user["user_id"] == self.config.admin_id))
+        lang, uid = user["lang"], user["user_id"]
+        content = menu_text(user)
+        if self.config.ads_enabled and uid != self.config.admin_id:
+            seconds = self.ad_seconds(uid)
+            content += "\n\n" + (t(lang,"ad_active",time=f"{seconds//60:02d}:{seconds%60:02d}") if seconds else t(lang,"sponsor_locked" if self.config.sponsor_enabled else "ad_locked"))
+        self.support_waiting.pop(uid, None)
+        return await self.show(event, content, menu_keyboard(lang, uid == self.config.admin_id, self.config.ads_enabled))
+
 
     async def start(self, message: Message, bot: Bot):
         user = self.db.touch(message.from_user.id)
@@ -550,6 +785,13 @@ class VoiceStudio:
     def help_text(self, lang):
         return header(lang, t(lang, "help", mb=self.config.max_mb, seconds=self.config.max_seconds))
 
+    async def ads_command(self,message: Message,bot: Bot):
+        user = self.db.touch(message.from_user.id)
+        lang = user["lang"]
+        if await self.require_member(message,bot,lang):
+            content,kb = self.ad_menu(lang,user["user_id"])
+            return await self.show(message,content,kb)
+
     async def help_command(self, message: Message):
         lang = self.db.touch(message.from_user.id)["lang"]
         await self.show(message, self.help_text(lang), back_keyboard(lang))
@@ -566,12 +808,25 @@ class VoiceStudio:
             return await message.answer(t(lang, "busy"))
         self.db.delete(uid)
         self.support_rate.pop(uid, None)
+        self.support_waiting.pop(uid, None)
         await message.answer(t(lang, "deleted"))
 
     async def support(self, message: Message, command: CommandObject, bot: Bot):
         uid = message.from_user.id
         lang = self.db.touch(uid)["lang"]
         content = (command.args or "").strip()
+        if not content:
+            return await self.open_support(message, uid, lang)
+        await self.send_support(message, bot, uid, lang, content)
+
+    async def open_support(self, event, uid, lang):
+        now = time.monotonic()
+        self.support_waiting = {k:v for k,v in self.support_waiting.items() if v > now}
+        self.support_waiting[uid] = now + 300
+        return await self.show(event, header(lang,t(lang,"support_prompt")), keyboard(
+            [button(t(lang,"support_cancel"),"support:cancel")]))
+
+    async def send_support(self, message, bot, uid, lang, content):
         if not content or len(content) > 1500:
             return await message.answer(t(lang, "support_usage"))
         now = time.monotonic()
@@ -588,23 +843,49 @@ class VoiceStudio:
                 "<i>Reply to this message to answer the user.</i>",
             )
             self.db.add_ticket(ticket.message_id, uid)
-            await message.answer(t(lang, "support_sent"))
+            self.support_waiting.pop(uid, None)
+            await message.answer(t(lang, "support_sent"), reply_markup=back_keyboard(lang))
         except TelegramAPIError:
             await message.answer(t(lang, "unavailable"))
 
     def admin_text(self):
-        info = self.db.stats()
+        info = {**self.db.stats(), **self.db.extra_stats()}
         mode = "Rubber Band HD" if self.rubberband else "Standard DSP"
         return (
             "🛡 <b>VOICE CHANGER | ADMIN</b>\n━━━━━━━━━━━━━━\n\n"
             f"👥 Registered users: <b>{info['total']:,}</b>\n"
             f"🟢 Active (24h): <b>{info['active']:,}</b>\n"
+            f"📅 Active (30 days): <b>{info['active30']:,}</b>\n"
+            f"🎤 Users with conversions: <b>{info['converted_users']:,}</b>\n"
+            f"🎁 Verified ad rewards: <b>{info['ad_rewards']:,}</b>\n"
+            f"⏱ Active 20-min passes: <b>{info['unlocked']:,}</b>\n"
+            f"📢 Sponsor unlocks: <b>{info['sponsor_rewards']:,}</b>\n"
+            f"💰 Monetag: <b>{'Enabled' if self.config.monetag_enabled else 'Not configured'}</b>\n"
+            f"📣 Direct sponsor: <b>{'Enabled' if self.config.sponsor_enabled else 'Not configured'}</b>\n"
             f"🎧 Successful conversions: <b>{info['conversions']:,}</b>\n"
             f"⚙️ Pending/processing: <b>{len(self.processing)}</b>\n"
             f"🎛 Engine: <b>{mode}</b>\n\n"
+            "📣 /sponsor — set a direct ad\n/sponsoroff — turn it off\n\n"
             "📢 <b>Required channels</b>\n" + "\n".join(CHANNELS) +
             "\n\n🔒 Audio is never automatically forwarded. Reply to support requests here."
         )
+
+    async def sponsor_command(self,message: Message,command: CommandObject):
+        if message.from_user.id != self.config.admin_id:
+            return
+        text = (command.args or "").strip()
+        if not text or len(text)>2500:
+            return await message.answer("📢 <b>Direct sponsor ads</b>\nSend: <code>/sponsor Your advertisement</code>\nUse /sponsoroff to disable direct ads.\nOne ad unlocks the studio for 20 minutes.")
+        self.db.set_setting("sponsor_text",text)
+        self.config = replace(self.config,sponsor_text=text)
+        await message.answer("✅ Sponsor advertisement saved. Each user receives a 20-minute pass after the sponsored message.")
+
+    async def sponsor_off(self,message: Message):
+        if message.from_user.id != self.config.admin_id:
+            return
+        self.db.set_setting("sponsor_text","")
+        self.config = replace(self.config,sponsor_text="")
+        await message.answer("✅ Direct sponsor ads disabled.")
 
     async def admin(self, message: Message):
         lang = self.db.touch(message.from_user.id)["lang"]
@@ -635,6 +916,40 @@ class VoiceStudio:
             await query.answer()
         except TelegramAPIError:
             pass
+        if action == "sponsor:open" or action.startswith("sponsor:claim:"):
+            if not self.config.sponsor_enabled:
+                return
+            if not await self.require_member(query,bot,lang):
+                return
+            if self.ad_seconds(uid) > 0 or uid == self.config.admin_id:
+                content,kb = self.ad_menu(lang,uid)
+                return await self.show(query,content,kb)
+            if action.startswith("sponsor:claim:"):
+                result = self.db.claim_sponsor(action.split(":",2)[2],uid)
+                if result == "done":
+                    content,kb = self.ad_menu(lang,uid)
+                    return await self.show(query,t(lang,"sponsor_done")+"\n\n"+content,kb)
+                if result == "wait":
+                    return await query.message.answer(t(lang,"sponsor_wait"))
+            nonce = self.db.sponsor_attempt(uid)
+            rows = []
+            url = urlsplit(self.config.sponsor_url)
+            if url.scheme == "https" and url.hostname and not url.username and not url.password:
+                rows.append([Button(text=t(lang,"sponsor_link"),url=self.config.sponsor_url)])
+            rows.append([button(t(lang,"sponsor_claim"),"sponsor:claim:"+nonce,primary=True)])
+            rows.append([button(t(lang,"back"),"menu")])
+            content = header(lang,t(lang,"sponsor_title")+"\n\n"+escape(self.config.sponsor_text)+"\n\n"+t(lang,"sponsor_instruction"))
+            return await self.show(query,content,keyboard(*rows))
+        if action == "support:open":
+            return await self.open_support(query, uid, lang)
+        if action == "support:cancel":
+            self.support_waiting.pop(uid, None)
+            return await self.open_menu(query, user)
+        if action == "ads":
+            if await self.require_member(query, bot, lang):
+                content, kb = self.ad_menu(lang, uid)
+                return await self.show(query,content,kb)
+            return
         if action.startswith("lang:"):
             chosen = action.split(":", 1)[1]
             if chosen not in LANGS:
@@ -691,6 +1006,9 @@ class VoiceStudio:
                 return await message.answer(t(lang, "send_audio"))
         if not await self.require_member(message, bot, lang):
             return
+        if not self.can_convert(uid):
+            content, kb = self.ad_menu(lang,uid)
+            return await message.answer(content,reply_markup=kb)
         if (media.file_size or 0) > self.config.max_mb * 1024 * 1024:
             return await message.answer(t(lang, "too_big", mb=self.config.max_mb))
         if (getattr(media, "duration", 0) or 0) > self.config.max_seconds:
@@ -750,9 +1068,13 @@ class VoiceStudio:
             self.processing.discard(uid)
 
     async def other(self, message: Message, bot: Bot):
-        lang = self.db.touch(message.from_user.id)["lang"]
+        uid = message.from_user.id
+        lang = self.db.touch(uid)["lang"]
+        if message.text and self.support_waiting.get(uid,0) > time.monotonic():
+            return await self.send_support(message, bot, uid, lang, message.text.strip())
         if await self.require_member(message, bot, lang):
-            await message.answer(t(lang, "send_audio"), reply_markup=menu_keyboard(lang, message.from_user.id == self.config.admin_id))
+            await message.answer(t(lang,"send_audio") + "\n\n" + t(lang,"support_hint"),
+                reply_markup=menu_keyboard(lang,uid == self.config.admin_id,self.config.ads_enabled))
 
 async def configure_commands(bot: Bot, config: Config):
     commands = [
@@ -762,18 +1084,182 @@ async def configure_commands(bot: Bot, config: Config):
         BotCommand(command="help", description="How to use"),
         BotCommand(command="privacy", description="Privacy and stored data"),
         BotCommand(command="support", description="Contact admin (your choice)"),
+        BotCommand(command="ads", description="Check your 20-minute studio pass"),
         BotCommand(command="delete_my_data", description="Delete stored database data"),
     ]
     await bot.set_my_commands(commands)
     try:
         await bot.set_my_commands(
-            [*commands, BotCommand(command="admin", description="Admin dashboard")],
+            [*commands, BotCommand(command="admin", description="Admin dashboard"), BotCommand(command="sponsor", description="Set direct sponsored message"), BotCommand(command="sponsoroff", description="Disable direct sponsor ads")],
             scope=BotCommandScopeChat(chat_id=config.admin_id),
         )
     except TelegramAPIError:
         LOG.warning("Admin must start the bot to enable their private command menu.")
 
-async def start_render_health_server():
+def valid_tg_user(init_data: str, token: str, max_age: int = 3600) -> int:
+    """Verify Telegram Mini App HMAC and reject stale/replayed authentication."""
+    if not isinstance(init_data,str) or not 0 < len(init_data) <= 8192:
+        raise ValueError("invalid initData")
+    pairs = parse_qsl(init_data,keep_blank_values=True,strict_parsing=True,max_num_fields=32)
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate fields")
+    signature = data.pop("hash","")
+    check_string = "\n".join(f"{k}={v}" for k,v in sorted(data.items()))
+    key = hmac.new(b"WebAppData",token.encode(),hashlib.sha256).digest()
+    expected = hmac.new(key,check_string.encode(),hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature,expected):
+        raise ValueError("invalid signature")
+    age = int(time.time()) - int(data["auth_date"])
+    if not -30 <= age <= max_age:
+        raise ValueError("expired authentication")
+    uid = json.loads(data["user"])["id"]
+    if isinstance(uid,bool) or not isinstance(uid,int) or not 0 < uid < 2**53:
+        raise ValueError("invalid user")
+    return uid
+
+AD_PAGE = r"""<!doctype html>
+<html lang="__LANG__" dir="__DIR__">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>VoiceChanger Pro | Studio Pass</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{color-scheme:dark;--blue:#6f9cff;--ink:#0d1423;--card:#192338;--muted:#a9b6ce}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% 0%,#253b65,#0d1423 65%);color:#f3f7ff;font:16px system-ui,sans-serif;min-height:100vh;padding:24px 18px}
+main{max-width:440px;margin:auto}header{font-size:12px;font-weight:800;letter-spacing:.16em;color:#95b6ff;margin:10px 0 30px;text-align:center}
+.card{background:linear-gradient(165deg,#23314a,#151f32);border:1px solid #354760;padding:28px 23px;border-radius:28px;text-align:center;box-shadow:0 24px 60px #0004}
+.orb{display:grid;place-items:center;width:104px;height:104px;margin:0 auto 18px;border-radius:50%;background:#2f4778;border:1px solid #799df8;box-shadow:0 0 30px #5994ff30;font-size:46px}
+.badge{display:inline-block;font-size:11px;color:#abd2ff;border-radius:30px;background:#304567;padding:7px 13px;font-weight:800;letter-spacing:.08em}h1{font-size:29px;line-height:1.2;margin:14px 0}p{color:var(--muted);line-height:1.65}
+.timer{font-size:46px;font-variant-numeric:tabular-nums;letter-spacing:.03em;font-weight:800;margin:20px 0;color:#d9e7ff}
+button{width:100%;padding:16px;border-radius:15px;border:0;background:#75a1ff;color:#09162b;font:inherit;font-weight:850;cursor:pointer;min-height:55px}
+button:disabled{opacity:.55;cursor:default}button.secondary{background:#293952;color:#d5e4ff;margin-top:10px}
+.status{min-height:60px;font-size:14px;padding:10px 0 0;color:#bcd2ff;line-height:1.55}
+small{display:block;color:#95a4bd;line-height:1.6;text-align:center;padding:18px 5px}
+</style></head>
+<body><main>
+<header>🎙 VOICE CHANGER | PRO</header>
+<section class="card">
+<div class="orb" aria-hidden="true">🎧</div><div class="badge">STUDIO PASS</div>
+<h1 id="title"></h1><p id="desc"></p><div id="timer" class="timer">20:00</div>
+<button id="watch"></button><button id="close" class="secondary"></button>
+<div class="status" id="status" role="status" aria-live="polite"></div></section>
+<small id="privacy"></small>
+</main>
+<script>
+"use strict";
+const lang=__LANG_JSON__, zone=__ZONE_JSON__, sdk=__SDK_JSON__;
+const strings={
+ku:{title:"٢٠ خولەک ستودیۆی Pro",desc:"ڕێکلامێکی پشتڕاستکراو ببینە و هەموو کاریگەرییەکانی دەنگ بکەرەوە.",watch:"▶ بینینی ڕێکلام",close:"گەڕانەوە بۆ بۆت",privacy:"ڕێکلام بە Monetag پیشان دەدرێت. پاداشت تەنیا پاش پشتڕاستکردنەوە دەدرێت. پێویست ناکات کلیک لە ڕێکلام بکەیت.",open:"لە ناو تێلەگرام ئەم پەڕەیە بکەرەوە.",loading:"چاوەڕێی بارکردنی ڕێکلام بکە...",verifying:"چاوەڕێی پشتڕاستکردنەوە...",success:"✅ ٢٠ خولەک بەکارهێنان چالاکە!",error:"ڕێکلام ئێستا بەردەست نییە یان پشتڕاست نەکراوە؛ دواتر هەوڵ بدە.",blocked:"تکایە سەرەتا بەشداری هەردوو چەناڵ بکە.",pending:"پشتڕاستکردنەوە هێشتا تەواو نییە؛ دەتوانیت لە بۆت پشکنین بکەیت."},
+ar:{title:"20 دقيقة في استوديو Pro",desc:"شاهد إعلاناً مؤكداً لفتح جميع المؤثرات الصوتية.",watch:"▶ شاهد الإعلان",close:"العودة للبوت",privacy:"الإعلانات من Monetag. تمنح المكافأة بعد التحقق فقط. لا يلزم النقر على الإعلان.",open:"افتح الصفحة في تيليجرام.",loading:"جارٍ تحميل الإعلان...",verifying:"جارٍ التحقق...",success:"✅ تم تفعيل 20 دقيقة!",error:"الإعلان غير متاح أو غير مؤكد، حاول لاحقاً.",blocked:"اشترك أولاً في القناتين.",pending:"لم يكتمل التأكيد، تحقق من البوت."},
+en:{title:"20 minutes of Pro studio",desc:"Watch a verified reward ad and unlock all voice effects.",watch:"▶ Watch reward ad",close:"Return to bot",privacy:"Ads are provided by Monetag. Rewards require provider confirmation. Clicking an advertisement is not required.",open:"Open this page inside Telegram.",loading:"Loading an ad…",verifying:"Waiting for provider confirmation…",success:"✅ Your 20-minute pass is active!",error:"Ad unavailable or unverified. Please try again later.",blocked:"Join both required channels first.",pending:"Confirmation is still pending. Check your pass in the bot."}
+};
+const tr=strings[lang]||strings.en, $=id=>document.getElementById(id);
+for (const id of ["title","desc","watch","close","privacy"]) $(id).textContent=tr[id];
+const tg=window.Telegram?.WebApp;
+let activeUntil=0, sdkPromise=null, busy=false;
+function status(text){$("status").textContent=text}
+if(tg){tg.ready();tg.expand()}
+$("close").onclick=()=>tg?.close();
+function render(){let n=Math.max(0,activeUntil-Math.floor(Date.now()/1000));$("timer").textContent=n?String(Math.floor(n/60)).padStart(2,"0")+":"+String(n%60).padStart(2,"0"):"20:00";$("watch").disabled=busy||n>0||!tg?.initData}
+setInterval(render,1000);render();
+async function api(path){
+const res=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:tg.initData}),cache:"no-store"});
+if(!res.ok)throw Error(res.status===403?"blocked":"error");return res.json()
+}
+async function refresh(){const d=await api("/api/ad/status");activeUntil=d.until||0;render();return activeUntil>Math.floor(Date.now()/1000)}
+function loadSDK(){
+ if(sdkPromise)return sdkPromise;
+ sdkPromise=new Promise((resolve,reject)=>{
+ const el=document.createElement("script");el.src=sdk;el.dataset.zone=zone;el.dataset.sdk="show_"+zone;el.async=true;
+ el.onload=()=>typeof window["show_"+zone]==="function"?resolve():reject(Error("error"));
+ el.onerror=()=>{el.remove();reject(Error("error"))};document.head.append(el);
+ }).catch(e=>{sdkPromise=null;throw e});return sdkPromise;
+}
+if(!tg?.initData){status(tr.open)}else{refresh().then(v=>{if(v)status(tr.success)}).catch(()=>status(tr.error))}
+$("watch").onclick=async()=>{
+ if(busy||!tg?.initData)return;busy=true;render();
+ try{
+  if(await refresh()){status(tr.success);return}
+  status(tr.loading);await loadSDK();
+  const d=await api("/api/ad/start");
+  if(d.until){activeUntil=d.until;status(tr.success);return}
+  let adError=false;
+  try{await window["show_"+zone]({ymid:d.ymid,requestVar:"voice_pass"})}catch(e){adError=true}
+  // The SDK result is deliberately not accepted as a reward. Poll our server for the provider postback.
+  status(tr.verifying);
+  for(let i=0;i<12;i++){if(await refresh()){status(tr.success);return}if(adError && i>=2)break;await new Promise(r=>setTimeout(r,1800))}
+  status(adError?tr.error:tr.pending)
+ }catch(e){status(e.message==="blocked"?tr.blocked:tr.error)}
+ finally{busy=false;render()}
+};
+</script></body></html>
+"""
+
+def configure_ad_routes(app, studio, bot):
+    config, db = studio.config, studio.db
+    async def page(request):
+        lang = request.query.get("lang","ku")
+        if lang not in LANGS:
+            lang = "ku"
+        # Values are JSON-encoded and '<' escaped to avoid script-context injection.
+        def js(value):
+            return json.dumps(value).replace("<","\\u003c")
+        content = AD_PAGE.replace("__LANG__",lang).replace("__DIR__","rtl" if lang!="en" else "ltr").replace(
+            "__LANG_JSON__",js(lang)).replace("__ZONE_JSON__",js(config.monetag_zone)).replace("__SDK_JSON__",js(config.monetag_sdk_url))
+        return web.Response(text=content,content_type="text/html",headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+
+    async def authenticated_user(request):
+        try:
+            if request.content_length and request.content_length > 12288:
+                raise ValueError("body too large")
+            fields = await request.json()
+            uid = valid_tg_user(fields["initData"],config.token)
+            if not db.db.execute("SELECT 1 FROM users WHERE user_id=?",(uid,)).fetchone():
+                raise ValueError("not registered")
+            return uid
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            raise web.HTTPUnauthorized()
+
+    async def ad_status(request):
+        uid = await authenticated_user(request)
+        return web.json_response({"until":db.active_until(uid)},headers={"Cache-Control":"no-store"})
+
+    async def ad_start(request):
+        uid = await authenticated_user(request)
+        if not (await check_subscriptions(bot,uid)).allowed:
+            raise web.HTTPForbidden()
+        try:
+            ymid = db.ad_attempt(uid)
+        except ValueError:
+            raise web.HTTPTooManyRequests()
+        return web.json_response({"ymid":ymid} if ymid else {"until":db.active_until(uid)},headers={"Cache-Control":"no-store"})
+
+    async def postback(request):
+        args = request.query
+        if not hmac.compare_digest(args.get("secret","").encode(),config.postback_secret.encode()):
+            raise web.HTTPForbidden()
+        if args.get("zone_id") != config.monetag_zone:
+            raise web.HTTPForbidden()
+        if args.get("sub_zone_id") != config.monetag_zone or args.get("request_var") != "voice_pass":
+            return web.Response(text="ignored")
+        if args.get("event_type") not in ("click","impression") or args.get("reward_event_type") != "valued":
+            return web.Response(text="ignored")
+        ymid = args.get("ymid","")
+        if not ymid.startswith("m-") or len(ymid)>64:
+            raise web.HTTPBadRequest()
+        db.reward_ad(ymid,args.get("telegram_id",""))
+        # Always acknowledge duplicates; Monetag will retry non-200 responses.
+        return web.Response(text="OK")
+
+    app.router.add_get("/ads",page)
+    app.router.add_post("/api/ad/start",ad_start)
+    app.router.add_post("/api/ad/status",ad_status)
+    app.router.add_get("/postback",postback)
+
+
+async def start_render_health_server(studio=None, bot=None):
     """Render Web Services need an HTTP listener; a worker needs no port."""
     port = os.getenv("PORT")
     if not port:
@@ -782,9 +1268,11 @@ async def start_render_health_server():
     async def health(request):
         return web.Response(text="VoiceChanger Pro is running", content_type="text/plain")
 
-    app = web.Application()
+    app = web.Application(client_max_size=16384)
     app.router.add_get("/", health)
     app.router.add_get("/healthz", health)
+    if studio is not None and studio.config.monetag_enabled:
+        configure_ad_routes(app, studio, bot)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
@@ -810,7 +1298,10 @@ async def main():
     try:
         await configure_commands(bot, config)
         await bot.delete_webhook(drop_pending_updates=False)
-        health_runner = await start_render_health_server()
+        health_runner = await start_render_health_server(studio, bot)
+        if config.monetag_enabled and health_runner is None:
+            raise RuntimeError("Monetag requires a public HTTPS Web Service and PORT.")
+        LOG.info("Ads: %s", "direct sponsor" if studio.config.sponsor_enabled else "Monetag" if config.monetag_enabled else "not configured; free mode")
         LOG.info("VoiceChanger Pro running — %s", "Rubber Band" if rubberband else "Standard DSP")
         # Only one polling process should operate on this token.
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(),
